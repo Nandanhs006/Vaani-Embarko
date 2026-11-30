@@ -42,3 +42,10 @@ export interface VoiceTranscription {
   landmarks?: string;
   ai_status: string;
 }
+
+export interface BootstrapState {
+  is_configured: boolean;
+  demo_mode: boolean;
+  community?: Community | null;
+  communities: Community[];
+}

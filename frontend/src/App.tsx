@@ -7,10 +7,11 @@ import {
 } from 'lucide-react';
 import { MapContainer, TileLayer, Marker, Popup, useMap, Circle } from 'react-leaflet';
 import L from 'leaflet';
-import api from './services/api';
-import { Community, Grievance, VoiceTranscription } from './types';
+import api, { resolveMediaUrl } from './services/api';
+import { BootstrapState, Community, Grievance, VoiceTranscription } from './types';
 import SimulatorTab from './components/SimulatorTab';
 import AdminDashboard from './components/AdminDashboard';
+import SetupWizard from './components/SetupWizard';
 
 // Fix Leaflet marker icons
 const CARTO_KEY = (import.meta as any).env?.VITE_CARTO_KEY || '';
@@ -55,6 +56,9 @@ const MapController: React.FC<{ center: [number, number]; zoom?: number }> = ({ 
 export const App: React.FC = () => {
   // Navigation & View Mode
   const [activeTab, setActiveTab] = useState<'portal' | 'map' | 'resolver' | 'simulator' | 'admin'>('portal');
+  const [isBootstrapping, setIsBootstrapping] = useState(true);
+  const [isConfigured, setIsConfigured] = useState(true);
+  const [demoMode, setDemoMode] = useState<boolean>(() => window.location.search.includes('demo=true'));
   const [communities, setCommunities] = useState<Community[]>([]);
   const [selectedCommunity, setSelectedCommunity] = useState<Community | null>(null);
   const [showCreateCommunity, setShowCreateCommunity] = useState(false);
@@ -91,14 +95,42 @@ export const App: React.FC = () => {
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [offlineQueueCount, setOfflineQueueCount] = useState(0);
 
+  // Resolver Proof-of-Work Modal state
+  const [resolvingGrievance, setResolvingGrievance] = useState<Grievance | null>(null);
+  const [resolveNote, setResolveNote] = useState('Inspected and repaired by facility technician. Verified operational.');
+  const [resolveAfterImage, setResolveAfterImage] = useState<File | null>(null);
+  const [resolveAfterPreview, setResolveAfterPreview] = useState<string | null>(null);
+  const [isResolving, setIsResolving] = useState(false);
+
   // Audio feedback & media recorder refs
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const timerIntervalRef = useRef<any>(null);
+  const recognitionRef = useRef<any>(null);
+  const liveTranscriptRef = useRef<string>('');
+
+  const bootstrapApp = async () => {
+    try {
+      const res = await api.get<BootstrapState>('/bootstrap');
+      setIsConfigured(res.data.is_configured);
+      if (res.data.demo_mode) setDemoMode(true);
+      if (res.data.communities.length > 0) {
+        setCommunities(res.data.communities);
+        const primary = res.data.community || res.data.communities[0];
+        setSelectedCommunity(primary);
+        setGpsCoords((prev) => prev || [primary.latitude, primary.longitude]);
+      }
+    } catch (e) {
+      console.warn('Bootstrap check fallback:', e);
+      fetchCommunities();
+    } finally {
+      setIsBootstrapping(false);
+    }
+  };
 
   // Initial Load & GPS fetch
   useEffect(() => {
-    fetchCommunities();
+    bootstrapApp();
     fetchGrievances();
 
     // Check offline queue
@@ -199,6 +231,7 @@ export const App: React.FC = () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       audioChunksRef.current = [];
+      liveTranscriptRef.current = '';
       const mediaRecorder = new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
 
@@ -212,6 +245,33 @@ export const App: React.FC = () => {
         setAudioUrl(URL.createObjectURL(audioBlob));
         handleVoiceProcessing(audioBlob);
       };
+
+      // Start Web Speech API live transcription if supported
+      const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+      if (SpeechRec) {
+        try {
+          const recognition = new SpeechRec();
+          recognition.lang = 'en-IN';
+          recognition.continuous = true;
+          recognition.interimResults = true;
+          recognition.onresult = (event: any) => {
+            let finalOrInterim = '';
+            for (let i = 0; i < event.results.length; i++) {
+              finalOrInterim += event.results[i][0].transcript + ' ';
+            }
+            const cleaned = finalOrInterim.trim();
+            if (cleaned) {
+              liveTranscriptRef.current = cleaned;
+              setIssueDescription(cleaned);
+            }
+          };
+          recognition.onerror = () => {};
+          recognition.start();
+          recognitionRef.current = recognition;
+        } catch (err) {
+          console.warn('SpeechRecognition start skipped:', err);
+        }
+      }
 
       mediaRecorder.start();
       setIsRecording(true);
@@ -238,6 +298,12 @@ export const App: React.FC = () => {
   };
 
   const stopRecording = () => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {}
+      recognitionRef.current = null;
+    }
     if (mediaRecorderRef.current && isRecording) {
       mediaRecorderRef.current.stop();
       mediaRecorderRef.current.stream.getTracks().forEach((track) => track.stop());
@@ -252,24 +318,22 @@ export const App: React.FC = () => {
     const formData = new FormData();
     formData.append('audio', blob, 'user_audio.webm');
 
-    // Use Web Speech API if supported to get live transcription text
-    let capturedText = issueDescription;
-    if (!capturedText) {
-      capturedText = "100 Feet Road junction pe bohot gehra pothole hai aur streetlights band hain, raat me accident hone ka khatra hai.";
+    const capturedText = (liveTranscriptRef.current || issueDescription || '').trim();
+    if (capturedText) {
+      formData.append('text_content', capturedText);
     }
-    formData.append('text_content', capturedText);
 
     try {
       const res = await api.post<VoiceTranscription>('/transcribe', formData);
       setTranscription(res.data);
-      setIssueDescription(res.data.transcript);
+      setIssueDescription(res.data.transcript || capturedText);
       setAiEngineStatus(res.data.ai_status);
 
       // Spoken confirmation feedback
       playSpokenAudio(`${res.data.landmarks || 'Aapki location'} ke paas ${res.data.category} problem note ho gayi hai. Kripya photo attach karein.`);
     } catch (err) {
       console.warn('Transcription error, using local fallback:', err);
-      setIssueDescription(capturedText);
+      if (capturedText) setIssueDescription(capturedText);
     } finally {
       setIsTranscribing(false);
     }
@@ -397,17 +461,33 @@ export const App: React.FC = () => {
     }
   };
 
-  // Resolver Status update
-  const handleResolverResolve = async (id: number) => {
+  // Resolver Status update (with optional After photo + note)
+  const openResolveModal = (g: Grievance) => {
+    setResolvingGrievance(g);
+    setResolveNote('Inspected and repaired by facility technician. Verified operational.');
+    setResolveAfterImage(null);
+    setResolveAfterPreview(null);
+  };
+
+  const handleSubmitResolution = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resolvingGrievance) return;
+    setIsResolving(true);
     try {
       const formData = new FormData();
       formData.append('status', 'Resolved');
-      formData.append('resolver_note', 'Inspected and repaired by facility technician. Verified operational.');
-      await api.patch(`/grievances/${id}/resolve`, formData);
+      formData.append('resolver_note', resolveNote || 'Verified operational.');
+      if (resolveAfterImage) {
+        formData.append('after_image', resolveAfterImage);
+      }
+      await api.patch(`/grievances/${resolvingGrievance.id}/resolve`, formData);
+      setResolvingGrievance(null);
       fetchGrievances();
       playSpokenAudio("Issue marked resolved with technician proof of work.");
     } catch (e) {
       console.warn('Resolve error:', e);
+    } finally {
+      setIsResolving(false);
     }
   };
 
@@ -432,6 +512,33 @@ export const App: React.FC = () => {
 
   const mapCenterCoords: [number, number] = gpsCoords || (selectedCommunity ? [selectedCommunity.latitude, selectedCommunity.longitude] : [12.9784, 77.6408]);
 
+  if (isBootstrapping) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+        <div className="flex items-center gap-3 text-slate-600 text-sm font-medium">
+          <RefreshCw size={18} className="animate-spin text-blue-600" />
+          <span>Loading Vaani Community Desk...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isConfigured) {
+    return (
+      <SetupWizard
+        onComplete={(state) => {
+          setIsConfigured(true);
+          setCommunities(state.communities);
+          if (state.community) {
+            setSelectedCommunity(state.community);
+            setGpsCoords([state.community.latitude, state.community.longitude]);
+          }
+          fetchGrievances();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
       {/* 1. TOP HEADER & COMMUNITY SWITCHER */}
@@ -445,11 +552,11 @@ export const App: React.FC = () => {
               <div className="flex items-center gap-2">
                 <span className="font-bold text-slate-900 tracking-tight text-lg">Vaani</span>
                 <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
-                  Community Civic Grievance
+                  {selectedCommunity?.category || 'Community Civic Grievance'}
                 </span>
               </div>
               <p className="text-xs text-slate-500 flex items-center gap-1">
-                <span>{selectedCommunity?.name || 'All Communities'}</span>
+                <span>{selectedCommunity?.name || 'Community Desk'}</span>
                 <span className="text-slate-300">•</span>
                 <span className="text-emerald-600 font-medium">{isOnline ? 'Online' : 'Offline Mode'}</span>
                 {offlineQueueCount > 0 && (
@@ -461,8 +568,8 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          {/* Navigation Tabs */}
-          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+          {/* Navigation Tabs (Desktop) */}
+          <div className="hidden md:flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
             <button
               onClick={() => setActiveTab('portal')}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
@@ -490,15 +597,17 @@ export const App: React.FC = () => {
               <Layers size={14} />
               <span>Resolver Board</span>
             </button>
-            <button
-              onClick={() => setActiveTab('simulator')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
-                activeTab === 'simulator' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Smartphone size={14} />
-              <span>Mobile Simulator</span>
-            </button>
+            {demoMode && (
+              <button
+                onClick={() => setActiveTab('simulator')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
+                  activeTab === 'simulator' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Smartphone size={14} />
+                <span>Mobile Simulator</span>
+              </button>
+            )}
             <button
               onClick={() => setActiveTab('admin')}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
@@ -512,35 +621,35 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* COMMUNITY SELECTION SUB-BAR */}
-      <div className="bg-white border-b border-slate-100 px-4 py-2">
-        <div className="max-w-6xl mx-auto flex items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-2 overflow-x-auto py-1">
-            <span className="text-slate-400 font-medium">Demo Community:</span>
-            {communities.map((c) => (
-              <button
-                key={c.id}
-                onClick={() => {
-                  setSelectedCommunity(c);
-                  setGpsCoords([c.latitude, c.longitude]);
-                }}
-                className={`px-2.5 py-1 rounded-full whitespace-nowrap transition-all ${
-                  selectedCommunity?.id === c.id
-                    ? 'bg-blue-600 text-white font-medium shadow-sm'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                {c.name}
-              </button>
-            ))}
+      {/* COMMUNITY SELECTION SUB-BAR (Demo Mode only when multiple communities exist) */}
+      {demoMode && communities.length > 1 && (
+        <div className="bg-white border-b border-slate-100 px-4 py-2">
+          <div className="max-w-6xl mx-auto flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 overflow-x-auto py-1">
+              <span className="text-slate-400 font-medium">Demo Community:</span>
+              {communities.map((c) => (
+                <button
+                  key={c.id}
+                  onClick={() => {
+                    setSelectedCommunity(c);
+                    setGpsCoords([c.latitude, c.longitude]);
+                  }}
+                  className={`px-2.5 py-1 rounded-full whitespace-nowrap transition-all ${
+                    selectedCommunity?.id === c.id
+                      ? 'bg-blue-600 text-white font-medium shadow-sm'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {c.name}
+                </button>
+              ))}
+            </div>
           </div>
-
-
         </div>
-      </div>
+      )}
 
       {/* MAIN VIEW CONTAINER */}
-      <main className="flex-1 max-w-6xl w-full mx-auto p-4 sm:p-6">
+      <main className="flex-1 max-w-6xl w-full mx-auto p-4 sm:p-6 pb-24 md:pb-6">
         {/* ======================================================== */}
         {/* VIEW 1: CITIZEN PORTAL (Matching exact uploaded reference) */}
         {/* ======================================================== */}
@@ -1024,7 +1133,7 @@ export const App: React.FC = () => {
                         <span className="text-[10px] text-slate-400 font-semibold block mb-1">BEFORE (REPORTED)</span>
                         <div className="h-28 rounded-xl overflow-hidden bg-slate-100 border border-slate-200">
                           {selectedGrievance.before_image_url ? (
-                            <img src={selectedGrievance.before_image_url} alt="Before" className="w-full h-full object-cover" />
+                            <img src={resolveMediaUrl(selectedGrievance.before_image_url)} alt="Before" className="w-full h-full object-cover" />
                           ) : (
                             <div className="w-full h-full flex items-center justify-center text-[11px] text-slate-400">No photo</div>
                           )}
@@ -1034,7 +1143,7 @@ export const App: React.FC = () => {
                         <span className="text-[10px] text-slate-400 font-semibold block mb-1">AFTER (RESOLVED)</span>
                         <div className="h-28 rounded-xl overflow-hidden bg-slate-100 border border-slate-200">
                           {selectedGrievance.after_image_url ? (
-                            <img src={selectedGrievance.after_image_url} alt="After" className="w-full h-full object-cover" />
+                            <img src={resolveMediaUrl(selectedGrievance.after_image_url)} alt="After" className="w-full h-full object-cover" />
                           ) : (
                             <div className="w-full h-full flex items-center justify-center text-[11px] text-slate-400 italic">Pending Fix</div>
                           )}
@@ -1150,8 +1259,8 @@ export const App: React.FC = () => {
                       <div className="flex items-center justify-between pt-1 border-t border-slate-100">
                         <span className="text-[10px] text-slate-400">Upvotes: {g.upvotes_count}</span>
                         <button
-                          onClick={() => handleResolverResolve(g.id)}
-                          className="px-2 py-1 bg-emerald-600 text-white rounded text-[10px] font-bold hover:bg-emerald-700"
+                          onClick={() => openResolveModal(g)}
+                          className="px-2 py-1 bg-emerald-600 text-white rounded text-[10px] font-bold hover:bg-emerald-700 cursor-pointer"
                         >
                           Mark Resolved
                         </button>
@@ -1180,8 +1289,8 @@ export const App: React.FC = () => {
                       </div>
                       <p className="text-xs text-slate-800 line-clamp-2">"{g.content}"</p>
                       <button
-                        onClick={() => handleResolverResolve(g.id)}
-                        className="w-full py-1 bg-emerald-600 text-white rounded text-[11px] font-bold hover:bg-emerald-700"
+                        onClick={() => openResolveModal(g)}
+                        className="w-full py-1 bg-emerald-600 text-white rounded text-[11px] font-bold hover:bg-emerald-700 cursor-pointer"
                       >
                         Upload After Proof & Resolve
                       </button>
@@ -1322,9 +1431,129 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* RESOLVER PROOF-OF-WORK MODAL */}
+      {resolvingGrievance && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                Resolve Ticket #{resolvingGrievance.id}
+              </h3>
+              <button onClick={() => setResolvingGrievance(null)} className="text-slate-400 hover:text-slate-600">
+                <X size={18} />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 line-clamp-2">
+              "{resolvingGrievance.content}"
+            </p>
+            <form onSubmit={handleSubmitResolution} className="space-y-3">
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Resolution Note</label>
+                <textarea
+                  rows={3}
+                  value={resolveNote}
+                  onChange={(e) => setResolveNote(e.target.value)}
+                  className="w-full text-xs p-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                  required
+                />
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">Attach "After" Proof Photo (optional)</label>
+                <label className="w-full flex items-center justify-center gap-2 p-2.5 bg-slate-50 border border-dashed border-slate-300 rounded-xl text-xs text-slate-600 hover:bg-slate-100 cursor-pointer">
+                  <Camera size={14} className="text-emerald-600" />
+                  <span className="truncate">{resolveAfterImage ? resolveAfterImage.name : 'Upload After Photo'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files?.[0]) {
+                        setResolveAfterImage(e.target.files[0]);
+                        setResolveAfterPreview(URL.createObjectURL(e.target.files[0]));
+                      }
+                    }}
+                  />
+                </label>
+                {resolveAfterPreview && (
+                  <img src={resolveAfterPreview} alt="After Preview" className="mt-2 h-24 w-full object-cover rounded-xl border border-slate-200" />
+                )}
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setResolvingGrievance(null)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isResolving}
+                  className="px-4 py-2 text-xs font-bold bg-emerald-600 text-white rounded-xl hover:bg-emerald-700 flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isResolving ? <RefreshCw size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
+                  Confirm Resolved
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MOBILE BOTTOM NAVIGATION BAR */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 px-2 py-1.5 flex items-center justify-around shadow-lg">
+        <button
+          onClick={() => setActiveTab('portal')}
+          className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-semibold ${
+            activeTab === 'portal' ? 'text-blue-600 bg-blue-50' : 'text-slate-500'
+          }`}
+        >
+          <Building2 size={16} />
+          <span>Portal</span>
+        </button>
+        <button
+          onClick={() => setActiveTab('map')}
+          className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-semibold ${
+            activeTab === 'map' ? 'text-blue-600 bg-blue-50' : 'text-slate-500'
+          }`}
+        >
+          <MapPin size={16} />
+          <span>Map</span>
+        </button>
+        <button
+          onClick={() => setActiveTab('resolver')}
+          className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-semibold ${
+            activeTab === 'resolver' ? 'text-blue-600 bg-blue-50' : 'text-slate-500'
+          }`}
+        >
+          <Layers size={16} />
+          <span>Board</span>
+        </button>
+        {demoMode && (
+          <button
+            onClick={() => setActiveTab('simulator')}
+            className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-semibold ${
+              activeTab === 'simulator' ? 'text-blue-600 bg-blue-50' : 'text-slate-500'
+            }`}
+          >
+            <Smartphone size={16} />
+            <span>Sim</span>
+          </button>
+        )}
+        <button
+          onClick={() => setActiveTab('admin')}
+          className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-semibold ${
+            activeTab === 'admin' ? 'text-blue-600 bg-blue-50' : 'text-slate-500'
+          }`}
+        >
+          <Settings size={16} />
+          <span>Admin</span>
+        </button>
+      </nav>
+
       {/* FLOATING ACTION BUTTONS: SOS & TRACK (Citizen Portal only) */}
       {activeTab === 'portal' && (
-        <div className="fixed bottom-5 right-5 z-40 flex flex-col gap-2.5">
+        <div className="fixed bottom-20 md:bottom-5 right-5 z-40 flex flex-col gap-2.5">
           <button
             onClick={() => {
               playSpokenAudio("Emergency alert dispatched to community security control desk.");

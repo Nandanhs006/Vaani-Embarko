@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { 
   ShieldCheck, Lock, LogOut, Plus, Trash2, Edit3, CheckCircle2, 
   AlertTriangle, Phone, Clock, ArrowRight, UserCheck, RefreshCw, 
-  Layers, Users, Sliders, X, Building2
+  Layers, Users, Sliders, X, Building2, Share2, Copy, Check
 } from 'lucide-react';
 import api from '../services/api';
 import { Community, Grievance } from '../types';
@@ -54,6 +54,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // New Rule Form Modal
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [formCategory, setFormCategory] = useState('Water');
   const [formResolver, setFormResolver] = useState('');
   const [formRole, setFormRole] = useState('Technician');
@@ -232,7 +234,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setShowShareModal(true)}
+            className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer"
+          >
+            <Share2 size={15} /> Share Portal
+          </button>
           {onOpenCreateCommunity && (
             <button
               onClick={onOpenCreateCommunity}
@@ -541,6 +549,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* SHARE COMMUNITY PORTAL MODAL */}
+      {showShareModal && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl space-y-4 text-center">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">Share Community Portal</h3>
+              <button onClick={() => setShowShareModal(false)} className="text-slate-400 hover:text-slate-600">
+                <X size={18} />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500">
+              Residents of <strong className="text-slate-700">{selectedCommunity?.name}</strong> can scan this QR code or open the link below to report issues by voice.
+            </p>
+            <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 inline-block mx-auto">
+              <img
+                src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(window.location.origin)}`}
+                alt="Community Portal QR Code"
+                className="w-40 h-40 mx-auto rounded-lg"
+              />
+            </div>
+            <div className="flex items-center gap-2 bg-slate-100 p-2 rounded-xl border border-slate-200">
+              <input
+                type="text"
+                readOnly
+                value={window.location.origin}
+                className="flex-1 bg-transparent text-xs font-mono text-slate-700 outline-none truncate"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(window.location.origin);
+                  setCopiedLink(true);
+                  setTimeout(() => setCopiedLink(false), 2000);
+                }}
+                className="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-bold flex items-center gap-1 hover:bg-blue-700 cursor-pointer"
+              >
+                {copiedLink ? <Check size={13} /> : <Copy size={13} />}
+                {copiedLink ? 'Copied' : 'Copy'}
+              </button>
+            </div>
           </div>
         </div>
       )}
