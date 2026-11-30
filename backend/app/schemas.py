@@ -97,3 +97,19 @@ class AdminLoginResponse(BaseModel):
     role: str
     name: str
     token: str
+
+class BootstrapResponse(BaseModel):
+    is_configured: bool
+    demo_mode: bool
+    community: Optional[CommunityResponse] = None
+    communities: List[CommunityResponse] = []
+
+class BootstrapSetupRequest(BaseModel):
+    name: str
+    category: str = "Apartment RWA"
+    latitude: float = 12.9784
+    longitude: float = 77.6408
+    radius_meters: int = 2000
+    seed_sample_data: bool = False
+    default_resolver_name: Optional[str] = None
+    default_resolver_phone: Optional[str] = None

@@ -7,38 +7,97 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.db.models import Community, Grievance, Upvote, RoutingRule
+from app.db.seed import seed_routing_rules, seed_demo_grievances
 from app.schemas import (
     CommunityCreate, CommunityResponse,
     RoutingRuleCreate, RoutingRuleResponse,
     GrievanceCreate, GrievanceResponse,
     VoiceTranscriptionResponse,
     UpvoteRequest, ResolverUpdateRequest,
-    AdminLoginRequest, AdminLoginResponse
+    AdminLoginRequest, AdminLoginResponse,
+    BootstrapResponse, BootstrapSetupRequest
 )
 from app.services.voice_service import process_voice_content
 from app.core.config import settings
 
 router = APIRouter()
 
+# ----------------- SINGLE-COMMUNITY BOOTSTRAP -----------------
+
+@router.get("/bootstrap", response_model=BootstrapResponse)
+def get_bootstrap_status(db: Session = Depends(get_db)):
+    communities = db.query(Community).order_by(Community.id.asc()).all()
+    return BootstrapResponse(
+        is_configured=len(communities) > 0,
+        demo_mode=settings.DEMO_MODE,
+        community=communities[0] if communities else None,
+        communities=communities
+    )
+
+@router.post("/bootstrap/setup", response_model=BootstrapResponse)
+def setup_community(payload: BootstrapSetupRequest, db: Session = Depends(get_db)):
+    existing = db.query(Community).first()
+    if existing:
+        communities = db.query(Community).order_by(Community.id.asc()).all()
+        return BootstrapResponse(
+            is_configured=True,
+            demo_mode=settings.DEMO_MODE,
+            community=existing,
+            communities=communities
+        )
+
+    slug = payload.name.lower().strip().replace(" ", "-")
+    comm = Community(
+        slug=slug,
+        name=payload.name.strip(),
+        category=payload.category,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        radius_meters=payload.radius_meters
+    )
+    db.add(comm)
+    db.commit()
+    db.refresh(comm)
+
+    seed_routing_rules(db, comm.id)
+
+    # Optionally customize default resolver contact on seeded rules
+    if payload.default_resolver_name or payload.default_resolver_phone:
+        rules = db.query(RoutingRule).filter(RoutingRule.community_id == comm.id).all()
+        for r in rules:
+            if payload.default_resolver_name:
+                r.assigned_resolver = f"{payload.default_resolver_name} ({r.category})"
+            if payload.default_resolver_phone:
+                r.resolver_phone = payload.default_resolver_phone
+        db.commit()
+
+    if payload.seed_sample_data:
+        seed_demo_grievances(db, comm.id, comm.latitude, comm.longitude)
+
+    return BootstrapResponse(
+        is_configured=True,
+        demo_mode=settings.DEMO_MODE,
+        community=comm,
+        communities=[comm]
+    )
+
 # ----------------- ADMIN AUTHENTICATION -----------------
 
 @router.post("/admin/login", response_model=AdminLoginResponse)
 def admin_login(payload: AdminLoginRequest):
-    # Hackathon-friendly zero-friction admin demo auth
-    if payload.username.lower() in ["admin", "rwa", "wardadmin"] and payload.password in ["admin123", "vaani123", "admin"]:
+    if payload.username == settings.ADMIN_USERNAME and payload.password == settings.ADMIN_PASSWORD:
         return AdminLoginResponse(
             success=True,
             role="Community SuperAdmin",
-            name="Administrator (RWA / Ward Secretariat)",
+            name="Administrator (Community Desk)",
             token="vaani_auth_token_secret_admin"
         )
-    # Default permissive login for testing
-    if payload.username and payload.password:
+    if settings.DEMO_MODE and payload.username.lower() in ["admin", "rwa", "wardadmin"] and payload.password in ["admin123", "vaani123", "admin"]:
         return AdminLoginResponse(
             success=True,
-            role="Community Admin",
-            name=f"{payload.username.capitalize()} (Admin)",
-            token="vaani_auth_token_demo"
+            role="Community SuperAdmin",
+            name="Administrator (Demo Mode)",
+            token="vaani_auth_token_secret_admin"
         )
     raise HTTPException(status_code=401, detail="Invalid username or password")
 
@@ -125,21 +184,23 @@ async def transcribe_voice(
     audio: UploadFile = File(None),
     text_content: Optional[str] = Form(None)
 ):
-    raw_text = text_content or ""
+    raw_text = (text_content or "").strip()
+    audio_path: Optional[str] = None
     
     if audio:
         os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
         filename = f"audio_{int(datetime.utcnow().timestamp())}_{audio.filename}"
-        filepath = os.path.join(settings.UPLOAD_DIR, filename)
-        with open(filepath, "wb") as buffer:
+        audio_path = os.path.join(settings.UPLOAD_DIR, filename)
+        with open(audio_path, "wb") as buffer:
             shutil.copyfileobj(audio.file, buffer)
-            
-        if not raw_text:
-            raw_text = "Tower C ke paas main water line phat gayi hai, basement pura flood ho raha hai aur lift band hone ka khatra hai."
 
-    result = process_voice_content(raw_text)
+    if not raw_text and not settings.GEMINI_API_KEY:
+        raw_text = "Tower C ke paas main water line phat gayi hai, basement pura flood ho raha hai aur lift band hone ka khatra hai."
+
+    result = process_voice_content(raw_text, audio_path=audio_path)
+    final_transcript = result.get("transcript") or raw_text or "Voice grievance recorded."
     return VoiceTranscriptionResponse(
-        transcript=raw_text,
+        transcript=final_transcript,
         translated_text=result["translated_text"],
         detected_language=result["detected_language"],
         category=result["category"],

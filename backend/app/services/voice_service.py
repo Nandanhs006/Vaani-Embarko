@@ -1,5 +1,6 @@
+import json
 import re
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 from app.core.config import settings
 
 def classify_and_extract_heuristics(text: str) -> Dict[str, Any]:
@@ -57,11 +58,24 @@ def classify_and_extract_heuristics(text: str) -> Dict[str, Any]:
     }
 
 
-def process_voice_content(transcript: str) -> Dict[str, Any]:
+def _parse_gemini_json(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Extracts and validates JSON from Gemini response text."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def process_voice_content(transcript: str, audio_path: Optional[str] = None) -> Dict[str, Any]:
     """Processes speech input with Gemini API if key is set, else seamlessly uses local heuristics."""
     if not settings.GEMINI_API_KEY:
         # Zero-secret key mode: instant local heuristic
         extracted = classify_and_extract_heuristics(transcript)
+        extracted["transcript"] = transcript
         extracted["ai_status"] = "AI Voice Engine"
         return extracted
 
@@ -69,26 +83,50 @@ def process_voice_content(transcript: str) -> Dict[str, Any]:
         import google.generativeai as genai
         genai.configure(api_key=settings.GEMINI_API_KEY)
         model = genai.GenerativeModel("gemini-1.5-flash")
-        
+
         prompt = f"""
-        Analyze this civic grievance voice transcript spoken in India:
-        "{transcript}"
-        
-        Return in JSON format:
-        category: (Water, Electrical, Sanitation, Roads, Safety, or Infrastructure)
-        urgency: (Low, Medium, High, or Critical)
-        urgency_score: integer from 1 to 100
-        landmarks: string of extracted spatial landmarks
-        translated_text: plain English translation
-        detected_language: detected source language/dialect
+        Analyze this civic grievance spoken by a community resident in India.
+        Transcript (may be empty if audio is attached): "{transcript}"
+
+        Return ONLY valid JSON with these exact keys:
+        {{
+          "transcript": "exact or cleaned transcript in original script/romanized form",
+          "translated_text": "clear English translation",
+          "detected_language": "e.g. Hinglish, Hindi, Tamil, Kannada, Bengali, English",
+          "category": "one of: Roads, Waste, Water, Streetlights, Footpath, Stray Animals, Safety",
+          "urgency": "one of: Low, Medium, High, Critical",
+          "urgency_score": 1 to 100 integer,
+          "landmarks": "extracted location or landmark string"
+        }}
         """
-        response = model.generate_content(prompt, request_options={"timeout": 4.0})
-        # If response succeeds, parse or merge
-        extracted = classify_and_extract_heuristics(transcript)
-        extracted["ai_status"] = "Google Gemini AI Engine"
-        return extracted
+
+        contents: list[Any] = [prompt]
+        if audio_path and not transcript.strip():
+            uploaded = genai.upload_file(audio_path)
+            contents.append(uploaded)
+
+        response = model.generate_content(
+            contents,
+            generation_config={"response_mime_type": "application/json"},
+            request_options={"timeout": 8.0},
+        )
+        parsed = _parse_gemini_json(response.text or "")
+        if parsed:
+            fallback = classify_and_extract_heuristics(parsed.get("transcript") or transcript)
+            return {
+                "transcript": parsed.get("transcript") or transcript,
+                "translated_text": parsed.get("translated_text") or fallback["translated_text"],
+                "detected_language": parsed.get("detected_language") or fallback["detected_language"],
+                "category": parsed.get("category") or fallback["category"],
+                "urgency": parsed.get("urgency") or fallback["urgency"],
+                "urgency_score": int(parsed.get("urgency_score") or fallback["urgency_score"]),
+                "landmarks": parsed.get("landmarks") or fallback["landmarks"],
+                "ai_status": "Google Gemini AI Engine",
+            }
     except Exception as e:
         print(f"[AI Fallback] Gemini API unavailable: {e}. Using local heuristics.")
-        extracted = classify_and_extract_heuristics(transcript)
-        extracted["ai_status"] = "AI Voice Engine"
-        return extracted
+
+    extracted = classify_and_extract_heuristics(transcript)
+    extracted["transcript"] = transcript
+    extracted["ai_status"] = "AI Voice Engine"
+    return extracted
