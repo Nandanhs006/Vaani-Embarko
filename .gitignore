@@ -1,0 +1,17 @@
+# Virtual environment
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Node modules & build outputs
+node_modules/
+dist/
+frontend_dist/
+*.log
+
+# Databases & local uploads
+*.db
+uploads/
+.DS_Store
+.env

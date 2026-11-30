@@ -1,0 +1,19 @@
+version: '3.8'
+
+services:
+  vaani-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vaani_community_civic_grievance
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      # Starts in zero-secret key mode using local SQLite by default
+      - DATABASE_URL=sqlite:///./vaani.db
+    volumes:
+      - vaani_data:/app/uploads
+
+volumes:
+  vaani_data:
